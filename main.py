@@ -37,6 +37,9 @@ def main() -> int:
         # receipt must at least be valid JSON before it reaches /output.
         json.loads(source.read_text())
         shutil.copyfile(source, target)
+        # Grader reads /output as a different user; 0600/0660 output
+        # fails run_completes, so force world-readable.
+        os.chmod(target, 0o644)
         print(f"copied PREDICTED.json to {target}")
     else:
         # Bind not done yet (pre-submit local test). Write an explicit
@@ -48,6 +51,7 @@ def main() -> int:
             "note": "PREDICTED.json bind receipt not yet created",
         }
         target.write_text(json.dumps(placeholder, indent=2) + "\n")
+        os.chmod(target, 0o644)
         print(f"PREDICTED.json absent; wrote bind-pending placeholder to {target}")
     return 0
 
