@@ -4,14 +4,17 @@
 Run: python3 -m unittest test_bot -v
 """
 
+import http.client
+import json
 import tempfile
 import unittest
+import unittest.mock
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
 import bot as botmod
-from bot import Bot, VenueError, floor_to_step, slice_plan
+from bot import Bot, Venue, VenueError, floor_to_step, slice_plan
 
 PRICES = {"ZEC": 900.0, "NEAR": 2.0, "BTC": 90000.0, "ETH": 3000.0,
           "HYPE": 30.0, "XRP": 2.0}
@@ -48,6 +51,7 @@ class FakeVenue:
         self.refuse_next = 0     # refuse this many opening orders
         self.partial_close_qty = None  # cap each closing fill at this qty
         self.http_status = 200
+        self.instrument_calls = []     # per-symbol lookups, in order
 
     def account(self):
         return {"equity": self.equity, "raw": {}}
@@ -63,15 +67,17 @@ class FakeVenue:
                         "notional": abs(qty) * price, "pnl": None})
         return out
 
+    def instrument(self, symbol):
+        self.instrument_calls.append(symbol)
+        base = symbol.split("-")[0]
+        if base in self.missing or base not in PRICES:
+            raise VenueError("not found", status=404)
+        return {"symbol": symbol, "step": STEPS[base],
+                "min_qty": STEPS[base], "price": PRICES[base]}
+
     def instruments(self):
-        out = {}
-        for base in PRICES:
-            if base in self.missing:
-                continue
-            symbol = f"{base}-PERP.HYPERLIQUID"
-            out[symbol] = {"symbol": symbol, "step": STEPS[base],
-                           "min_qty": STEPS[base], "price": PRICES[base]}
-        return out
+        raise AssertionError(
+            "list endpoint must not be used (proxy truncates it)")
 
     def place_order(self, label, symbol, side, qty, effect):
         qty = float(qty)
@@ -162,6 +168,53 @@ class BotTest(unittest.TestCase):
         bot.step(at(31, 17, 30))
         self.assertIn("HYPE-PERP.HYPERLIQUID", venue.pos)
         self.assertEqual(bot.state["substituted"].get("NEAR"), "HYPE")
+
+    def test_instrument_lookup_per_symbol_only(self):
+        venue = FakeVenue()
+        bot = self.make_bot(venue)
+        bot.step(at(31, 17, 30))
+        self.assertEqual(
+            venue.instrument_calls,
+            ["ZEC-PERP.HYPERLIQUID", "NEAR-PERP.HYPERLIQUID",
+             "BTC-PERP.HYPERLIQUID", "ETH-PERP.HYPERLIQUID"])
+
+    def test_instrument_lookup_retries_transport(self):
+        venue = Venue("https://venue.invalid", "test-key",
+                      retry_attempts=4, retry_pause_s=0)
+        payload = json.dumps(
+            {"symbol": "ZEC-PERP.HYPERLIQUID", "qty_increment": "0.01",
+             "min_qty": "0.01"}).encode()
+        attempts = []
+
+        class FakeResp:
+            status = 200
+
+            def read(self):
+                return payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def flaky(req, timeout=None):
+            attempts.append(req.full_url)
+            if len(attempts) == 1:
+                raise http.client.IncompleteRead(b"partial")
+            if len(attempts) == 2:
+                raise http.client.RemoteDisconnected("closed")
+            return FakeResp()
+
+        with unittest.mock.patch.object(
+                botmod.urllib.request, "urlopen", flaky):
+            info = venue.instrument("ZEC-PERP.HYPERLIQUID")
+        self.assertEqual(len(attempts), 3)
+        self.assertTrue(all(
+            url.endswith("/v1/instruments/ZEC-PERP.HYPERLIQUID")
+            for url in attempts))
+        self.assertEqual(info["step"], 0.01)
+        self.assertEqual(info["min_qty"], 0.01)
 
     def test_refused_slice_recorded_not_crash(self):
         venue = FakeVenue()

@@ -35,6 +35,7 @@ Python 3 standard library only.
 """
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -155,12 +156,29 @@ class Venue:
     """Thin predicted.gg HTTP client. Amounts are decimal strings,
     auth is a Bearer agent key, errors are {code, message, details}."""
 
-    def __init__(self, base_url, api_key, timeout=20):
+    def __init__(self, base_url, api_key, timeout=20, retry_attempts=4,
+                 retry_pause_s=1.0):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        self.retry_attempts = retry_attempts
+        self.retry_pause_s = retry_pause_s
 
     def _request(self, method, path, body=None):
+        """GETs retry transport failures (the proxy truncates large
+        payloads: IncompleteRead / RemoteDisconnected). POSTs never
+        retry here — a blind order retry could double exposure; the
+        caller reconciles by label instead."""
+        attempts = self.retry_attempts if method == "GET" else 1
+        for attempt in range(attempts):
+            try:
+                return self._request_once(method, path, body)
+            except VenueError as exc:
+                if exc.status is not None or attempt == attempts - 1:
+                    raise
+                time.sleep(self.retry_pause_s * (attempt + 1))
+
+    def _request_once(self, method, path, body=None):
         url = self.base_url + path
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
@@ -182,7 +200,8 @@ class Venue:
             retry = exc.headers.get("Retry-After") if exc.headers else None
             raise VenueError(message, status=exc.code, code=code,
                              retry_after=float(retry) if retry else None)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.HTTPException) as exc:
             raise VenueError(f"transport: {exc}")
 
     def account(self):
@@ -225,30 +244,36 @@ class Venue:
                         "notional": notional or 0.0, "pnl": pnl})
         return out
 
-    def instruments(self):
-        _, payload = self._request(
-            "GET", "/v1/instruments?asset_class=crypto")
-        rows = unwrap_list(payload, ["instruments", "data", "items"])
-        out = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            symbol = row.get("symbol") or row.get("id") or ""
-            if not symbol:
-                continue
-            step = first_number(row, ["qty_increment", "step_size",
-                                      "quantity_step", "lot_size"])
-            min_qty = first_number(row, ["min_qty", "minimum_qty",
-                                         "min_quantity"])
-            if step is None:
-                step = min_qty or 0.0001
-            if min_qty is None:
-                min_qty = step
-            out[symbol] = {"symbol": symbol, "step": step,
-                           "min_qty": min_qty,
-                           "price": first_number(
-                               row, ["mark_price", "last_price", "price"])}
-        return out
+    def instrument(self, symbol):
+        """One instrument by symbol. The full crypto list payload is
+        large enough that the proxy truncates it (IncompleteRead), so
+        the bot only ever looks up the handful of perps it trades."""
+        path = "/v1/instruments/" + urllib.parse.quote(symbol, safe="")
+        _, payload = self._request("GET", path)
+        row = payload
+        if isinstance(payload, dict):
+            for key in ("instrument", "data", "item"):
+                if isinstance(payload.get(key), dict):
+                    row = payload[key]
+                    break
+        if not isinstance(row, dict) or not row:
+            raise VenueError(f"empty instrument payload for {symbol}",
+                             status=404)
+        found = row.get("symbol") or row.get("id") or symbol
+        if found != symbol:
+            raise VenueError(
+                f"instrument lookup {symbol} returned {found}", status=404)
+        step = first_number(row, ["qty_increment", "step_size",
+                                  "quantity_step", "lot_size"])
+        min_qty = first_number(row, ["min_qty", "minimum_qty",
+                                     "min_quantity"])
+        if step is None:
+            step = min_qty or 0.0001
+        if min_qty is None:
+            min_qty = step
+        return {"symbol": symbol, "step": step, "min_qty": min_qty,
+                "price": first_number(
+                    row, ["mark_price", "last_price", "price"])}
 
     def place_order(self, label, symbol, side, qty: Decimal, effect):
         body = {
@@ -288,9 +313,19 @@ class CoinbaseTrend:
         product = f"{base}-USD"
         url = (f"https://api.exchange.coinbase.com/products/{product}"
                f"/candles?granularity=3600")
-        req = urllib.request.Request(url, headers={"User-Agent": "bot"})
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            candles = json.loads(resp.read().decode())
+        candles = None
+        for attempt in range(4):
+            req = urllib.request.Request(url, headers={"User-Agent": "bot"})
+            try:
+                with urllib.request.urlopen(
+                        req, timeout=self.timeout) as resp:
+                    candles = json.loads(resp.read().decode())
+                break
+            except (urllib.error.URLError, TimeoutError, OSError,
+                    http.client.HTTPException) as exc:
+                if attempt == 3:
+                    raise VenueError(f"trend feed {product}: {exc}")
+                time.sleep(attempt + 1)
         # Coinbase rows: [time, low, high, open, close, volume], newest first.
         if not isinstance(candles, list) or len(candles) <= TREND_HOURS:
             raise VenueError(f"not enough candles for {product}")
@@ -488,16 +523,22 @@ class Bot:
         HYPE, then XRP, at the same weight, and the swap is logged."""
         if self.instruments is not None:
             return self.instruments
-        listed = self.venue.instruments()
         resolved, used = {}, set()
         for base, weight in WEIGHTS:
             candidates = [base] + [s for s in SUBSTITUTES if s not in used]
-            chosen = None
+            chosen, info = None, None
             for candidate in candidates:
-                symbol = f"{candidate}-PERP.HYPERLIQUID"
-                if symbol in listed and candidate not in used:
-                    chosen = candidate
-                    break
+                if candidate in used:
+                    continue
+                try:
+                    info = self.venue.instrument(
+                        f"{candidate}-PERP.HYPERLIQUID")
+                except VenueError as exc:
+                    if exc.status == 404:
+                        continue      # genuinely absent: try substitute
+                    raise             # transport/other: defer, no entry
+                chosen = candidate
+                break
             if chosen is None:
                 raise VenueError(f"no venue perp for {base} or substitutes")
             if chosen != base:
@@ -505,7 +546,7 @@ class Bot:
                 self.log(f"SUBSTITUTE {base} perp missing on venue; "
                          f"using {chosen} at weight {weight}x")
             used.add(chosen)
-            info = dict(listed[f"{chosen}-PERP.HYPERLIQUID"])
+            info = dict(info)
             info.update({"base": chosen, "weight": weight,
                          "wanted_base": base})
             resolved[base] = info
