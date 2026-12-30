@@ -627,7 +627,9 @@ class Bot:
             current = held.get(info["symbol"])
             if current and ((current["qty"] > 0) ==
                             (trend["direction"] == "long")):
-                target -= current["notional"]
+                # Venue notional is signed (shorts negative); the
+                # remaining target is against its absolute size.
+                target -= abs(current["notional"])
             if target <= DUST_NOTIONAL:
                 continue
             side = "buy" if trend["direction"] == "long" else "sell"
@@ -654,8 +656,22 @@ class Bot:
             current_notional = 0.0
             if current and ((current["qty"] > 0) ==
                             (target["direction"] == "long")):
-                current_notional = current["notional"]
+                # Signed venue notional: a full short reads -40000,
+                # which must count as 40000 held, not a deficit.
+                current_notional = abs(current["notional"])
             deficit = target["notional"] - current_notional
+            if deficit < -TOPUP_MIN_DEFICIT and current:
+                # Overshoot (e.g. signed-notional bug, price run):
+                # trim back to target, closing slices only.
+                excess = -deficit
+                price = abs(current["notional"] / current["qty"])
+                side = "sell" if target["direction"] == "long" else "buy"
+                self.log(f"TRIM {symbol} excess ${excess:.0f} "
+                         f"back to ${target['notional']:.0f}")
+                for qty in slice_plan(excess, price, equity,
+                                      info["step"], info["min_qty"]):
+                    self.send_slice(symbol, side, qty, "close", "trim")
+                continue
             if deficit <= TOPUP_MIN_DEFICIT:
                 continue
             attempts = self.state["topup_attempts"].get(symbol, 0)

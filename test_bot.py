@@ -63,8 +63,9 @@ class FakeVenue:
                 continue
             base = symbol.split("-")[0]
             price = PRICES[base]
+            # Real venue notional is signed: shorts read negative.
             out.append({"symbol": symbol, "qty": qty, "mark": price,
-                        "notional": abs(qty) * price, "pnl": None})
+                        "notional": qty * price, "pnl": None})
         return out
 
     def instrument(self, symbol):
@@ -101,7 +102,7 @@ class FakeVenue:
         return self.by_label.get(label)
 
     def gross(self):
-        return sum(p["notional"] for p in self.positions())
+        return sum(abs(p["notional"]) for p in self.positions())
 
 
 class BotTest(unittest.TestCase):
@@ -351,6 +352,24 @@ class BotTest(unittest.TestCase):
         result = bot.step(at(31, 23, 30))
         self.assertEqual(result["action"], "waiting")
         self.assertEqual(venue.orders, [])
+
+    def test_short_topup_signed_notional_no_overshoot(self):
+        # Regression: venue notional for shorts is negative; a full
+        # $40k BTC short must not read as an $80k deficit.
+        venue = FakeVenue()
+        trend = FakeTrend({"BTC": "short", "ETH": "short"})
+        bot = self.make_bot(venue, trend)
+        bot.step(at(31, 17, 30))
+        self.assertAlmostEqual(venue.gross(), 400000.0, delta=2000)
+        venue.orders.clear()
+        bot.step(at(31, 17, 35))
+        self.assertEqual(venue.orders, [])
+        # Overshoot trims back to target with closing slices.
+        venue.pos["BTC-PERP.HYPERLIQUID"] *= 3
+        bot.step(at(31, 17, 40))
+        btc = [p for p in venue.positions()
+               if p["symbol"].startswith("BTC")][0]
+        self.assertAlmostEqual(abs(btc["notional"]), 40000.0, delta=2000)
 
     def test_final_flat_cutoff(self):
         venue, bot = self.entered_bot()
