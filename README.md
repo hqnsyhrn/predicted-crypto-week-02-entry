@@ -1,5 +1,9 @@
 # Daily-Bank Perp 4x — predicted-crypto-week-02
 
+[![make.fun bounty](https://make.fun/badge/predicted-crypto-week-02.svg)](https://make.fun/bounty/predicted-crypto-week-02)
+[![rank](https://make.fun/badge/predicted-crypto-week-02/hqnsyhrn/predicted-crypto-week-02-entry/rank.svg)](https://make.fun/bounty/predicted-crypto-week-02)
+[![reward](https://make.fun/badge/predicted-crypto-week-02/hqnsyhrn/predicted-crypto-week-02-entry/reward.svg)](https://make.fun/bounty/predicted-crypto-week-02)
+
 Entry for the make.fun bounty
 [Race a live crypto bot, spot or perps, on predicted.gg for a week](https://make.fun/bounty/predicted-crypto-week-02).
 
