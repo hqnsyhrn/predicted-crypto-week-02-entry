@@ -214,7 +214,29 @@ class Venue:
                                             "total_equity", "net_equity"])
         if equity is None:
             raise VenueError("account payload has no equity field")
-        return {"equity": equity, "raw": payload}
+        # Exposure cross-check for flat confirmation. The account
+        # carries long/short market value at top level and a signed
+        # net_market_value per domain; shorts read negative there too.
+        long_mv = first_number(account, ["long_market_value"])
+        short_mv = first_number(account, ["short_market_value"])
+        gross_mv = net_mv = None
+        if long_mv is not None or short_mv is not None:
+            gross_mv = abs(long_mv or 0.0) + abs(short_mv or 0.0)
+            net_mv = (long_mv or 0.0) + (short_mv or 0.0)
+        domains = account.get("domains")
+        if isinstance(domains, list) and domains:
+            domain_net = [first_number(d, ["net_market_value"])
+                          for d in domains if isinstance(d, dict)]
+            domain_net = [v for v in domain_net if v is not None]
+            if domain_net:
+                net_mv = sum(domain_net)
+                if gross_mv is None:
+                    gross_mv = sum(abs(v) for v in domain_net)
+        leverage = (gross_mv / equity
+                    if gross_mv is not None and equity > 0 else None)
+        return {"equity": equity, "gross_market_value": gross_mv,
+                "net_market_value": net_mv, "leverage": leverage,
+                "raw": payload}
 
     def positions(self):
         _, payload = self._request("GET", "/v1/positions")
@@ -238,6 +260,13 @@ class Venue:
                                           "value_usd", "notional_usd"])
             if notional is None and mark:
                 notional = abs(qty) * mark
+            # Venue market_value is SIGNED: a short reads negative.
+            # Notional in this bot is always a magnitude; direction
+            # lives in the signed qty alone. (1 Jan 2027: negative
+            # short notional made open_positions() read an all-short
+            # book as flat and the bank exit sent zero close orders.)
+            if notional is not None:
+                notional = abs(notional)
             pnl = first_number(row, ["unrealized_pnl", "unrealised_pnl",
                                      "pnl", "unrealized_pl"])
             out.append({"symbol": symbol, "qty": qty, "mark": mark,
@@ -556,8 +585,11 @@ class Bot:
 
     @staticmethod
     def open_positions(positions):
+        # abs() on both: qty is signed by direction and venue
+        # notional/market_value is signed too, so a short must count
+        # exactly like a long here.
         return [p for p in positions
-                if abs(p["qty"]) > 0 and p["notional"] >= 1.0]
+                if abs(p["qty"]) > 0 and abs(p["notional"]) >= 1.0]
 
     def _roll_day(self, now, positions):
         """Start a fresh UTC trading day only when flat. Open positions
@@ -710,6 +742,41 @@ class Bot:
         self.save_state()
         self.log(f"EXIT triggered: {reason}; latch set, no re-entry today")
 
+    def _venue_confirms_flat(self):
+        """Flat is confirmed only from a FRESH venue read: positions
+        list empty AND, when the account payload carries it, gross
+        market value / leverage ~0. A failed fetch never confirms
+        flat. Positions reading empty while the account still shows
+        leverage is a serious mismatch: stay in exiting state and
+        keep retrying instead of latching a false flat."""
+        try:
+            fresh_positions = self.venue.positions()
+            account = self.venue.account()
+        except VenueError as exc:
+            self.log(f"flat confirmation fetch failed, staying in "
+                     f"exiting state: {exc}")
+            return False
+        if self.open_positions(fresh_positions):
+            return False
+        leverage = account.get("leverage")
+        gross_mv = account.get("gross_market_value")
+        if leverage is not None and leverage > 0.01:
+            self.log(f"SERIOUS MISMATCH: positions read empty but "
+                     f"account leverage {leverage:.3f} "
+                     f"(gross market value {gross_mv}); NOT flat, "
+                     f"staying in exiting state and retrying")
+            return False
+        return True
+
+    def _finish_exit_if_flat(self):
+        if not self._venue_confirms_flat():
+            return False
+        if self.state.get("exiting"):
+            self.state["exiting"] = False
+            self.save_state()
+        self.log("venue confirms FLAT; latch holds for the day")
+        return True
+
     def exit_step(self, equity, positions):
         """Close open positions slice by slice from the venue's own
         position record. Exact quantity for the final slice and for
@@ -717,11 +784,7 @@ class Bot:
         when the venue confirms flat."""
         open_pos = self.open_positions(positions)
         if not open_pos:
-            if self.state.get("exiting"):
-                self.state["exiting"] = False
-                self.save_state()
-                self.log("venue confirms FLAT; latch holds for the day")
-            return True
+            return self._finish_exit_if_flat()
         instruments = {}
         try:
             instruments = {i["symbol"]: i
@@ -731,7 +794,10 @@ class Bot:
         for pos in open_pos:
             symbol, qty = pos["symbol"], abs(pos["qty"])
             side = "sell" if pos["qty"] > 0 else "buy"
-            price = pos.get("mark") or (pos["notional"] / qty if qty else 0)
+            # abs(): notional magnitude over signed qty would price a
+            # short negative and break slice sizing.
+            price = pos.get("mark") or (abs(pos["notional"]) / qty
+                                        if qty else 0)
             info = instruments.get(symbol, {})
             step = info.get("step", 0)
             remaining = Decimal(str(qty))
@@ -760,7 +826,7 @@ class Bot:
                     break
                 current = fresh.get(symbol)
                 if current is None or abs(current["qty"]) == 0 or \
-                        current["notional"] < 1.0:
+                        abs(current["notional"]) < 1.0:
                     remaining = Decimal(0)
                 else:
                     remaining = Decimal(str(abs(current["qty"])))
@@ -769,16 +835,7 @@ class Bot:
         # Confirm flat from a fresh venue read in the same cycle, so
         # the latch/exiting state and the day rollover see the truth
         # immediately instead of one poll later.
-        try:
-            fresh_positions = self.venue.positions()
-        except VenueError:
-            return False
-        if not self.open_positions(fresh_positions):
-            self.state["exiting"] = False
-            self.save_state()
-            self.log("venue confirms FLAT; latch holds for the day")
-            return True
-        return False
+        return self._finish_exit_if_flat()
 
     # -- one poll cycle ----------------------------------------------------
     def step(self, now=None):
@@ -814,9 +871,19 @@ class Bot:
                 (open_pos or self.state.get("entered_today")):
             self.begin_exit("flat")
 
+        # A latch (bank/stop/flat/lock/final) means flat. If positions
+        # are open under a latch without exiting state — the exact
+        # aftermath of the 1 Jan false-flat — close them now instead
+        # of sitting latched on live exposure.
+        if self.state.get("latched") and open_pos and \
+                not self.state.get("exiting"):
+            self.log(f"SERIOUS: latched {self.state['latched']} but "
+                     f"{len(open_pos)} positions open; exiting now")
+            self.begin_exit(self.state["latched"])
+
         if self.state.get("exiting"):
-            self.exit_step(equity, positions)
-            self.heartbeat(equity, len(open_pos))
+            flat = self.exit_step(equity, positions)
+            self.heartbeat(equity, 0 if flat else len(open_pos))
             return {"ok": True, "action": "exit",
                     "reason": self.state.get("exit_reason"),
                     "equity": equity}
@@ -833,15 +900,15 @@ class Bot:
                 self.log(f"BANK day {day_pct:+.2%} equity {equity:.2f} "
                          f"anchor {anchor:.2f}")
                 self.begin_exit("bank")
-                self.exit_step(equity, positions)
-                self.heartbeat(equity, len(open_pos))
+                flat = self.exit_step(equity, positions)
+                self.heartbeat(equity, 0 if flat else len(open_pos))
                 return {"ok": True, "action": "bank", "equity": equity}
             if day_pct <= STOP_PCT:
                 self.log(f"STOP day {day_pct:+.2%} equity {equity:.2f} "
                          f"anchor {anchor:.2f}")
                 self.begin_exit("stop")
-                self.exit_step(equity, positions)
-                self.heartbeat(equity, len(open_pos))
+                flat = self.exit_step(equity, positions)
+                self.heartbeat(equity, 0 if flat else len(open_pos))
                 return {"ok": True, "action": "stop", "equity": equity}
 
         if self.state.get("latched"):

@@ -52,20 +52,34 @@ class FakeVenue:
         self.partial_close_qty = None  # cap each closing fill at this qty
         self.http_status = 200
         self.instrument_calls = []     # per-symbol lookups, in order
+        self.fake_leverage = None      # force account leverage reading
+        self.fail_positions = False
 
     def account(self):
-        return {"equity": self.equity, "raw": {}}
+        gross = sum(abs(qty) * PRICES[s.split("-")[0]]
+                    for s, qty in self.pos.items() if qty)
+        leverage = self.fake_leverage
+        if leverage is None:
+            leverage = gross / self.equity if self.equity else 0.0
+        return {"equity": self.equity, "gross_market_value": gross,
+                "net_market_value": gross, "leverage": leverage,
+                "raw": {}}
 
     def positions(self):
+        if self.fail_positions:
+            raise VenueError("transport: positions fetch failed")
         out = []
         for symbol, qty in self.pos.items():
             if qty == 0:
                 continue
             base = symbol.split("-")[0]
             price = PRICES[base]
-            # Real venue notional is signed: shorts read negative.
+            # Parsed shape after Venue.positions(): qty signed by
+            # direction, notional always a magnitude. The raw venue
+            # market_value is signed; the parser test below pins the
+            # conversion from that raw shape.
             out.append({"symbol": symbol, "qty": qty, "mark": price,
-                        "notional": qty * price, "pnl": None})
+                        "notional": abs(qty) * price, "pnl": None})
         return out
 
     def instrument(self, symbol):
@@ -370,6 +384,155 @@ class BotTest(unittest.TestCase):
         btc = [p for p in venue.positions()
                if p["symbol"].startswith("BTC")][0]
         self.assertAlmostEqual(abs(btc["notional"]), 40000.0, delta=2000)
+
+    # -- short-position regression (1 Jan 2027 false flat) ----------------
+    def test_parser_real_venue_short_shape(self):
+        # Real venue rows: negative qty, negative market_value, no
+        # side field. Parser must yield signed qty + magnitude
+        # notional, and open_positions must count the shorts.
+        payload = json.dumps({"as_of": "2027-01-01T01:17:09Z", "items": [
+            {"symbol": "ZEC-PERP.HYPERLIQUID", "qty": "-266.67",
+             "mark_price": "900.0", "market_value": "-240003.0",
+             "unrealized_pnl": "12000.0", "leverage": "1.85"},
+            {"symbol": "BTC-PERP.HYPERLIQUID", "qty": "-0.44444",
+             "mark_price": "90000.0", "market_value": "-39999.6",
+             "unrealized_pnl": "2000.0", "leverage": "0.31"},
+        ]}).encode()
+
+        class FakeResp:
+            status = 200
+
+            def read(self):
+                return payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        venue = Venue("https://venue.invalid", "test-key",
+                      retry_attempts=1, retry_pause_s=0)
+        with unittest.mock.patch.object(
+                botmod.urllib.request, "urlopen",
+                lambda req, timeout=None: FakeResp()):
+            positions = venue.positions()
+        self.assertEqual(len(positions), 2)
+        self.assertTrue(all(p["qty"] < 0 for p in positions))
+        self.assertTrue(all(p["notional"] > 0 for p in positions))
+        self.assertEqual(len(Bot.open_positions(positions)), 2)
+
+    def test_account_parser_signed_market_values(self):
+        payload = json.dumps({
+            "equity": "130586.92", "long_market_value": "0",
+            "short_market_value": "-488000.0",
+            "domains": [{"domain": "crypto_perp",
+                         "net_market_value": "-488000.0"}]}).encode()
+
+        class FakeResp:
+            status = 200
+
+            def read(self):
+                return payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        venue = Venue("https://venue.invalid", "test-key",
+                      retry_attempts=1, retry_pause_s=0)
+        with unittest.mock.patch.object(
+                botmod.urllib.request, "urlopen",
+                lambda req, timeout=None: FakeResp()):
+            account = venue.account()
+        self.assertAlmostEqual(account["gross_market_value"], 488000.0)
+        self.assertAlmostEqual(account["net_market_value"], -488000.0)
+        self.assertGreater(account["leverage"], 3.0)
+
+    def entered_shorts_bot(self, directions=None):
+        venue = FakeVenue()
+        trend = FakeTrend(directions or
+                          {b: "short" for b in PRICES})
+        bot = self.make_bot(venue, trend)
+        bot.step(at(31, 17, 30))
+        venue.orders.clear()
+        return venue, bot
+
+    def test_all_short_bank_exit_buys_to_flat(self):
+        venue, bot = self.entered_shorts_bot()
+        self.assertTrue(all(q < 0 for q in venue.pos.values()))
+        venue.equity = 109580.0       # +9.58% day, the 1 Jan trigger
+        result = bot.step(at(31, 18, 0))
+        self.assertEqual(result["action"], "bank")
+        closes = [o for o in venue.orders if o["effect"] == "close"]
+        self.assertGreater(len(closes), 0)
+        self.assertTrue(all(o["side"] == "buy" for o in closes))
+        self.assertEqual(venue.gross(), 0)
+        self.assertFalse(bot.state["exiting"])
+        self.assertEqual(bot.state["latched"], "bank")
+
+    def test_all_short_stop_exit_buys_to_flat(self):
+        venue, bot = self.entered_shorts_bot()
+        venue.equity = 94900.0
+        result = bot.step(at(31, 18, 0))
+        self.assertEqual(result["action"], "stop")
+        closes = [o for o in venue.orders if o["effect"] == "close"]
+        self.assertGreater(len(closes), 0)
+        self.assertTrue(all(o["side"] == "buy" for o in closes))
+        self.assertEqual(venue.gross(), 0)
+        self.assertEqual(bot.state["latched"], "stop")
+
+    def test_mixed_long_short_bank_exit(self):
+        venue, bot = self.entered_shorts_bot(
+            {"ZEC": "short", "NEAR": "short"})
+        self.assertLess(venue.pos["ZEC-PERP.HYPERLIQUID"], 0)
+        self.assertGreater(venue.pos["BTC-PERP.HYPERLIQUID"], 0)
+        venue.equity = 108500.0
+        bot.step(at(31, 18, 0))
+        self.assertEqual(venue.gross(), 0)
+        by_symbol = {}
+        for o in venue.orders:
+            if o["effect"] == "close":
+                by_symbol.setdefault(o["symbol"], set()).add(o["side"])
+        self.assertEqual(by_symbol["ZEC-PERP.HYPERLIQUID"], {"buy"})
+        self.assertEqual(by_symbol["BTC-PERP.HYPERLIQUID"], {"sell"})
+
+    def test_heartbeat_counts_short_positions(self):
+        venue, bot = self.entered_shorts_bot()
+        bot.step(at(31, 17, 35))
+        heartbeat = json.loads(
+            (self.state_dir / "heartbeat.json").read_text())
+        self.assertEqual(heartbeat["positions"], 4)
+
+    def test_latched_with_open_shorts_exits(self):
+        # Exact 1 Jan aftermath state: latched bank, exiting False,
+        # shorts still open. Next cycle must close them, not sit.
+        venue, bot = self.entered_shorts_bot()
+        bot.state["latched"] = "bank"
+        bot.state["exiting"] = False
+        bot.save_state()
+        result = bot.step(at(31, 18, 0))
+        self.assertEqual(result["action"], "exit")
+        self.assertEqual(venue.gross(), 0)
+        self.assertEqual(bot.state["latched"], "bank")
+
+    def test_empty_positions_but_leverage_never_confirms_flat(self):
+        venue = FakeVenue()
+        venue.fake_leverage = 3.74    # account says ~$488k gross open
+        bot = self.make_bot(venue)
+        bot.begin_exit("bank")
+        self.assertFalse(bot.exit_step(130586.92, []))
+        self.assertTrue(bot.state["exiting"])   # mismatch: keep retrying
+
+    def test_positions_fetch_failure_never_confirms_flat(self):
+        venue = FakeVenue()
+        bot = self.make_bot(venue)
+        bot.begin_exit("bank")
+        venue.fail_positions = True
+        self.assertFalse(bot.exit_step(130586.92, []))
+        self.assertTrue(bot.state["exiting"])
 
     def test_final_flat_cutoff(self):
         venue, bot = self.entered_bot()
